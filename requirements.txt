@@ -5,3 +5,7 @@ bleak>=0.21.0,<4      # BLE connection (3.x requires Python 3.10+)
 pynput>=1.7.6,<2      # Keyboard simulation
 rumps>=0.4.0,<0.5     # Menubar app
 pyobjc-framework-ServiceManagement>=9.0   # "Start at Login" (SMAppService)
+
+# Optional wired transport; failed imports fall back to BLE.
+pyusb>=1.2.1,<2
+hidapi>=0.14,<1

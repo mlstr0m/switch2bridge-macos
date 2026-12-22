@@ -183,6 +183,12 @@ check("bridge->dsu: A->Circle", pkt[37] & 0x20)
 check("bridge->dsu: analog ly high", pkt[41] >= 254, pkt[41])
 check("bridge->dsu: rx centered", 127 <= pkt[42] <= 129, pkt[42])
 
+# Send neutral before reporting disconnected; client must not keep stale inputs.
+srv.set_connected(False)
+neutral, _ = cli.recvfrom(1024)
+check("disconnect: neutral buttons", neutral[36:40] == bytes(4))
+check("disconnect: neutral axes", all(127 <= a <= 129 for a in neutral[40:44]))
+check("disconnect: slot reports disconnected", srv._port_info(D.PAD_SLOT)[1] == 0)
 # stop
 srv.stop()
 check("stop: not running", not srv.running)

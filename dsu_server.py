@@ -29,6 +29,7 @@ MSG_DATA = 0x100002
 PAD_MAC = b"\x02S2BRG"
 PAD_SLOT = 0
 MODEL_FULL_GYRO = 2
+CONN_USB = 1
 CONN_BLUETOOTH = 2
 BATTERY_NA = 0x00
 
@@ -73,6 +74,8 @@ class DSUServer:
         self._clients = {}  # addr -> last request time
         self._counter = 0
         self._connected = False
+        self._transport = CONN_BLUETOOTH
+        self._state_lock = threading.RLock()
 
     # --- lifecycle ---
 
@@ -119,8 +122,13 @@ class DSUServer:
         with self._lock:
             self._clients.clear()
 
-    def set_connected(self, connected):
-        self._connected = bool(connected)
+    def set_connected(self, connected, transport="BLE"):
+        with self._state_lock:
+            if self._connected and not connected:
+                # Clear held controls before announcing disconnection.
+                self.push({}, 0.0, 0.0, 0.0, 0.0)
+            self._transport = CONN_USB if transport == "USB" else CONN_BLUETOOTH
+            self._connected = bool(connected)
 
     def client_count(self):
         now = time.monotonic()
@@ -140,11 +148,11 @@ class DSUServer:
 
     def _port_info(self, slot):
         if slot == PAD_SLOT:
-            state = 2 if self._connected else 0
-            return struct.pack(
-                "<BBBB6sB", slot, state, MODEL_FULL_GYRO, CONN_BLUETOOTH,
-                PAD_MAC, BATTERY_NA,
-            )
+            with self._state_lock:
+                return struct.pack(
+                    "<BBBB6sB", slot, 2 if self._connected else 0,
+                    MODEL_FULL_GYRO, self._transport, PAD_MAC, BATTERY_NA,
+                )
         return struct.pack("<BBBB6sB", slot, 0, 0, 0, b"\x00" * 6, 0)
 
     def _data_packet(self, buttons, lx, ly, rx, ry):
@@ -233,9 +241,12 @@ class DSUServer:
             targets = list(self._clients)
         if not targets:
             return
-        pkt = self._data_packet(buttons, lx, ly, rx, ry)
-        for addr in targets:
-            try:
-                sock.sendto(pkt, addr)
-            except OSError as e:
-                log.warning("DSU send to %s failed: %s", addr, e)
+        with self._state_lock:
+            if not self._connected:
+                return
+            pkt = self._data_packet(buttons, lx, ly, rx, ry)
+            for addr in targets:
+                try:
+                    sock.sendto(pkt, addr)
+                except OSError as e:
+                    log.warning("DSU send to %s failed: %s", addr, e)

@@ -22,6 +22,8 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -58,6 +60,12 @@ except ImportError:
         pass
 
 from dsu_server import DSUServer
+from report_rate import ReportRate
+from usb_transport import IDLE_TIMEOUT_S, USBTransport
+
+# hidapi on macOS retains its manager on the first calling thread. Keep USB
+# handle operations on a single persistent native thread across sessions.
+_USB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="switch2-usb")
 
 SMAppService = None
 try:
@@ -71,7 +79,7 @@ except ImportError:
 # ============================================================
 
 APP_NAME = "Switch2 Bridge"
-APP_VERSION = "1.4.0"  # single source of truth — read by setup_app.py & build_dmg.sh
+APP_VERSION = "1.5.0"  # single source of truth — read by setup_app.py & build_dmg.sh
 INPUT_CHAR_UUID = "7492866c-ec3e-4619-8258-32755ffcc0f9"
 # …f8 streams the input reports of an AU-market controller that has no …f9
 # at all (issue #15); ndeadly/switch2_controller_research also lists it as the
@@ -322,6 +330,7 @@ class Mappings:
             "input_char": None,
             "address": None,
         },
+        "connection": {"prefer_usb": False, "auto_connect": False},
     }
 
     BUTTON_NAMES = frozenset(DEFAULT["buttons"])
@@ -355,6 +364,8 @@ class Mappings:
         self.dsu_port = 26760
         self.input_char = None  # None = auto-detect the input characteristic
         self.ble_address = None  # None = connect to any matching controller
+        self.prefer_usb = False
+        self.auto_connect = False
         # Consumed by the UI tick: error → alert, warning → notification
         self.last_error = None
         self.last_warning = None
@@ -492,6 +503,15 @@ class Mappings:
             raise ValueError('"ble" must be an object')
         self.input_char = self._parse_uuid(ble.get("input_char"), warnings)
         self.ble_address = self._parse_address(ble.get("address"), warnings)
+        connection = cfg.get("connection", {})
+        if not isinstance(connection, dict):
+            raise ValueError('"connection" must be an object')
+        for key, default in (("prefer_usb", False), ("auto_connect", False)):
+            value = connection.get(key, default)
+            if not isinstance(value, bool):
+                warnings.append(f'"connection.{key}" must be true or false; using {default}')
+                value = default
+            setattr(self, key, value)
 
         if warnings:
             self.last_warning = "\n".join(warnings)
@@ -500,6 +520,12 @@ class Mappings:
         """Persist the DSU toggle back into mappings.json (best effort)."""
         self.dsu_enabled = bool(enabled)
         self._persist("dsu", "enabled", self.dsu_enabled, "DSU toggle")
+
+    def set_connection_preference(self, key, enabled):
+        if key not in ("prefer_usb", "auto_connect"):
+            raise ValueError("Unknown connection preference")
+        setattr(self, key, bool(enabled))
+        self._persist("connection", key, bool(enabled), key)
 
     def set_input_char(self, uuid):
         """Remember an auto-detected input characteristic (best effort)."""
@@ -595,12 +621,16 @@ class ControllerBridge:
         self.is_reconnecting = False
         self.controller_name = None
         self.packet_count = 0
+        self.transport = None
+        self.report_rate = ReportRate()
         self.calibration = StickCalibration()
         # Set by worker, consumed by the main-thread UI tick via take_*();
         # the lock makes read-and-clear atomic so no message is lost.
         self._msg_lock = threading.Lock()
         self._last_error = None
         self._last_notice = None
+        self._watch_retry = False
+        self._last_watch_error = None
         # Key state: which key each input source holds, and how many sources
         # hold each key (two buttons mapped to the same key must not release
         # it while one of them is still down). Reentrant: _set_stick_key
@@ -623,6 +653,12 @@ class ControllerBridge:
     @last_error.setter
     def last_error(self, value):
         with self._msg_lock:
+            if value and self._watch_retry:
+                # Report a given failure once per watch session. A successful
+                # connection resets the suppression; no repeated UI spam.
+                if value == self._last_watch_error:
+                    return
+                self._last_watch_error = value
             self._last_error = value
 
     @property
@@ -710,6 +746,7 @@ class ControllerBridge:
             return
 
         self.packet_count += 1
+        self.report_rate.observe()
 
         b = self.mappings.buttons
         b2, b3, b4 = data[2], data[3], data[4]
@@ -1027,9 +1064,16 @@ class ControllerBridge:
         an auto-reconnect is worth attempting). On failure, last_error is set.
         """
         client = BleakClient(address, timeout=CONNECT_TIMEOUT)
+        self.transport = "BLE"
+        self.report_rate.reset()
         self._client = client
         self.is_connecting = True
         notifying = None  # UUID we subscribed to, for the teardown below
+        accepting_reports = True
+
+        def on_report(sender, data):
+            if accepting_reports and not self._stop_event.is_set():
+                self._on_data(sender, data)
         try:
             try:
                 await client.connect()
@@ -1048,7 +1092,7 @@ class ControllerBridge:
 
             self.calibration.reset()  # a different controller may reconnect
             try:
-                await client.start_notify(input_char, self._on_data)
+                await client.start_notify(input_char, on_report)
                 notifying = input_char
             except Exception as e:
                 log.exception("start_notify failed")
@@ -1061,6 +1105,7 @@ class ControllerBridge:
             self.is_reconnecting = False
             if self.dsu is not None:
                 self.dsu.set_connected(True)
+            self._last_watch_error = None
             log.info("connected to %s @ %s", name, address)
             if reconnected:
                 self.last_notice = f"Reconnected to {name}"
@@ -1071,10 +1116,13 @@ class ControllerBridge:
                 await asyncio.sleep(0.1)
             return True
         finally:
+            accepting_reports = False  # late bleak callbacks cannot re-press a key
             self.is_connecting = False
             self.is_connected = False
             self.controller_name = None
             self._client = None
+            self.transport = None
+            self.report_rate.reset()
             if self.dsu is not None:
                 self.dsu.set_connected(False)
             self.release_all_keys()
@@ -1104,19 +1152,125 @@ class ControllerBridge:
             return "Bluetooth is turned off. Enable it in Control Center and retry."
         return f"Bluetooth scan failed: {exc}"
 
-    async def _connect_async(self):
+    def usb_allowed(self):
+        # A BLE-pinned config belongs to one player; never silently attach
+        # that instance to some other controller plugged into USB.
+        return self.mappings.prefer_usb and self.mappings.ble_address is None
+
+    @staticmethod
+    async def _usb_call(fn, *args):
+        # A cancelled coroutine must wait for the bounded native operation
+        # before closing its handle; never close a handle while read is active.
+        task = asyncio.get_running_loop().run_in_executor(_USB_EXECUTOR, partial(fn, *args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            try:
+                await task
+            except Exception:
+                log.debug("USB operation stopped", exc_info=True)
+            raise
+
+    async def _usb_session(self, reconnected=False):
+        if not self.usb_allowed():
+            return False
+        transport = USBTransport()
+        self.is_connecting = True
+        reached_stream = False
+        try:
+            result = await self._usb_call(
+                transport.open,
+                tuple((address, spi_read_command(address, STICK_BLOCK_LEN))
+                      for address in (FACTORY_STICK_LEFT, FACTORY_STICK_RIGHT)),
+                parse_spi_reply, player_lights_command(PLAYER_LIGHT_PATTERN),
+            )
+            if result is None:
+                if transport.last_error:
+                    log.info("%s; trying Bluetooth", transport.last_error)
+                return False
+            if self._stop_event.is_set():
+                return False
+            packet, blocks = result
+            self.calibration.reset()
+            self.calibration.apply_factory(*(decode_stick_block(b) for b in blocks))
+            self.report_rate.reset()
+            self.transport = "USB"
+            self.controller_name = "Switch 2 Pro Controller"
+            self.is_connecting = False
+            self.is_searching = False
+            self.is_connected = True
+            self.is_reconnecting = False
+            if self.dsu is not None:
+                self.dsu.set_connected(True, transport="USB")
+            reached_stream = True
+            self._last_watch_error = None
+            log.info("connected over USB")
+            if reconnected:
+                self.last_notice = "Reconnected over USB"
+            last = time.monotonic()
+            self._on_data(None, packet)
+            while not self._stop_event.is_set():
+                packet = await self._usb_call(transport.read)
+                if self._stop_event.is_set():
+                    break
+                if packet is not None:
+                    last = time.monotonic()
+                    self._on_data(None, packet)
+                elif time.monotonic() - last >= IDLE_TIMEOUT_S:
+                    log.info("USB input timed out; reconnecting")
+                    break
+            return reached_stream
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("USB transport failed")
+            return reached_stream
+        finally:
+            # Clear state and keys before the first await: cancellation during
+            # libusb/HID close must never leave input pressed or UI connected.
+            self.is_connecting = False
+            self.is_connected = False
+            self.controller_name = None
+            self.transport = None
+            self.report_rate.reset()
+            if self.dsu is not None:
+                self.dsu.set_connected(False)
+            self.release_all_keys()
+            # Reads and initialization are finished before closing.
+            await self._usb_call(transport.close)
+
+    async def _connect_async(self, watch=False):
         was_connected = False
+        retry_delay = 1.0
         deadline = time.monotonic() + INITIAL_SCAN_WINDOW
         try:
             while not self._stop_event.is_set():
+                watch = self.mappings.auto_connect
+                self._watch_retry = watch
                 self.is_searching = True
                 self.packet_count = 0
+                if await self._usb_session(reconnected=was_connected):
+                    if self._stop_event.is_set():
+                        return
+                    was_connected = True
+                    retry_delay = 1.0
+                    deadline = time.monotonic() + RECONNECT_WINDOW
+                    self.is_reconnecting = True
+                    self.last_notice = "Wired controller disconnected — reconnecting…"
+                    await asyncio.sleep(0.5)
+                    continue
                 try:
                     address, name = await self._find_controller()
                 except Exception as e:
-                    log.exception("BLE scan failed")
+                    log.warning("BLE scan failed: %s", e)
                     self.last_error = self._scan_error_message(e)
-                    return
+                    if not watch:
+                        return
+                    # Surface the first distinct failure and back off while
+                    # keeping the opt-in USB watch usable.
+                    retry_delay = min(15.0, max(3.0, retry_delay * 2))
+                    await asyncio.sleep(retry_delay)
+                    continue
 
                 if self._stop_event.is_set():
                     return
@@ -1127,7 +1281,7 @@ class ControllerBridge:
                     streamed = await self._session(
                         address, name, reconnected=was_connected
                     )
-                    if not streamed and was_connected:
+                    if not streamed and was_connected and not watch:
                         # Still auto-retrying — keep the failure in the logs
                         # only; a notification per attempt would spam the user.
                         self.last_error = None
@@ -1139,17 +1293,18 @@ class ControllerBridge:
                     # Unexpected drop (controller slept, went out of range…):
                     # retry for RECONNECT_WINDOW before giving up.
                     was_connected = True
+                    retry_delay = 1.0
                     deadline = time.monotonic() + RECONNECT_WINDOW
                     self.is_reconnecting = True
                     self.last_notice = "Controller disconnected — reconnecting…"
                     log.info("connection dropped, entering reconnect loop")
                     continue
 
-                if address and not was_connected:
+                if address and not was_connected and not watch:
                     # Found it but couldn't connect — surface and stop.
                     return
 
-                if time.monotonic() > deadline:
+                if not watch and time.monotonic() > deadline:
                     self.last_error = (
                         "Could not reconnect to the controller."
                         if was_connected else
@@ -1162,10 +1317,12 @@ class ControllerBridge:
                     return
 
                 # keep is_searching set during the pause so the UI doesn't flicker
-                await asyncio.sleep(1.0)
+                retry_delay = min(15.0, retry_delay * 2) if watch and address and not streamed else 1.0
+                await asyncio.sleep(retry_delay)
         except asyncio.CancelledError:
             log.info("bridge task cancelled")
         finally:
+            self._watch_retry = False
             self.is_searching = False
             self.is_reconnecting = False
 
@@ -1179,10 +1336,11 @@ class ControllerBridge:
             and self._thread.is_alive()
         )
 
-    def connect(self):
+    def connect(self, watch=False):
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._last_watch_error = None
         self.last_error = None
         self.last_notice = None
 
@@ -1191,7 +1349,7 @@ class ControllerBridge:
             asyncio.set_event_loop(loop)
             self._loop = loop
             try:
-                self._task = loop.create_task(self._connect_async())
+                self._task = loop.create_task(self._connect_async(watch=watch))
                 try:
                     loop.run_until_complete(self._task)
                 except asyncio.CancelledError:
@@ -1251,6 +1409,8 @@ class Switch2BridgeApp(rumps.App):
         self._reveal_item = rumps.MenuItem("Edit mappings file…", callback=self._reveal_mappings)
         self._reload_item = rumps.MenuItem("Reload mappings", callback=self._reload_mappings)
         self._dsu_item = rumps.MenuItem("DSU server", callback=self._toggle_dsu)
+        self._usb_item = rumps.MenuItem("Prefer wired USB", callback=self._toggle_usb)
+        self._auto_item = rumps.MenuItem("Auto-connect on launch", callback=self._toggle_auto)
         self._login_item = rumps.MenuItem("Start at Login", callback=self._toggle_login)
         self._logs_item = rumps.MenuItem("Open logs…", callback=self._open_logs)
         self._version_item = rumps.MenuItem(f"{APP_NAME} v{APP_VERSION}")
@@ -1267,6 +1427,8 @@ class Switch2BridgeApp(rumps.App):
             self._reload_item,
             None,
             self._dsu_item,
+            self._usb_item,
+            self._auto_item,
             self._login_item,
             self._logs_item,
             None,
@@ -1274,10 +1436,8 @@ class Switch2BridgeApp(rumps.App):
             self._quit_item,
         ]
         self._sync_dsu()
+        self._sync_connection_preferences()
         self._sync_login_item()
-        # packets/s: sampled by the UI tick
-        self._rate_prev_count = 0
-        self._rate_prev_time = time.monotonic()
 
         self._last_state = None
         self._accessibility_checked = False
@@ -1349,6 +1509,8 @@ class Switch2BridgeApp(rumps.App):
             self._accessibility_checked = True
             self._check_accessibility()
             self._surface_mappings_messages()
+            if self.mappings.auto_connect:
+                self.bridge.connect(watch=True)
 
         err = self.bridge.take_error()
         if err:
@@ -1373,13 +1535,11 @@ class Switch2BridgeApp(rumps.App):
         if state == 'idle' and self._idle_note:
             self._detail_item.title = f"   ⚠️ {self._idle_note}"
         elif state == 'connected':
-            # in-place title update — no menu rebuild
-            count = self.bridge.packet_count
-            now = time.monotonic()
-            elapsed = now - self._rate_prev_time
-            rate = max(0.0, (count - self._rate_prev_count) / elapsed) if elapsed > 0 else 0.0
-            self._rate_prev_count, self._rate_prev_time = count, now
-            detail = f"   {count} pkts · {rate:.0f}/s"
+            # Stable rolling measured input rate, not an end-to-end latency claim.
+            rate, p50, max_gap = self.bridge.report_rate.snapshot()
+            detail = f"   {self.bridge.transport or 'BLE'} · {rate:.0f} reports/s"
+            if max_gap:
+                detail += f" · gap {p50:.1f} ms (max {max_gap:.0f})"
             if self.bridge.calibration.from_factory:
                 detail += " · sticks calibrated"
             if self.dsu.running:
@@ -1393,10 +1553,10 @@ class Switch2BridgeApp(rumps.App):
     def _on_action(self, _):
         state = self._current_state()
         if state == 'idle':
-            if not self._check_bluetooth():
+            if not self.bridge.usb_allowed() and not self._check_bluetooth():
                 return
             self._idle_note = None
-            self.bridge.connect()
+            self.bridge.connect(watch=self.mappings.auto_connect)
         elif state != 'stopping':
             self.bridge.disconnect()
         self._tick(None)
@@ -1444,9 +1604,26 @@ class Switch2BridgeApp(rumps.App):
         self.bridge.release_all_keys()
         ok = self.mappings.load()
         self._sync_dsu()
+        self._sync_connection_preferences()
         self._surface_mappings_messages()
         if ok:
             self._notify("Mappings reloaded", f"Loaded from {MAPPINGS_FILE.name}")
+
+    def _sync_connection_preferences(self):
+        self._usb_item.state = int(self.mappings.prefer_usb)
+        self._auto_item.state = int(self.mappings.auto_connect)
+
+    def _toggle_usb(self, _):
+        self.mappings.set_connection_preference("prefer_usb", not self.mappings.prefer_usb)
+        self._sync_connection_preferences()
+
+    def _toggle_auto(self, _):
+        self.mappings.set_connection_preference("auto_connect", not self.mappings.auto_connect)
+        self._sync_connection_preferences()
+        if self.mappings.auto_connect and self._current_state() == 'idle':
+            self.bridge.connect(watch=True)
+        elif not self.mappings.auto_connect and self._current_state() in ('searching', 'reconnecting'):
+            self.bridge.disconnect()
 
     def _toggle_dsu(self, _):
         self.mappings.set_dsu_enabled(not self.mappings.dsu_enabled)
@@ -1462,7 +1639,7 @@ class Switch2BridgeApp(rumps.App):
             self.dsu.host, self.dsu.port = m.dsu_host, m.dsu_port
         if m.dsu_enabled and not self.dsu.running:
             self.dsu.start()
-        self.dsu.set_connected(self.bridge.is_connected)
+        self.dsu.set_connected(self.bridge.is_connected, transport=self.bridge.transport or "BLE")
         if self.dsu.running:
             self._dsu_item.title = f"DSU server ({self.dsu.host}:{self.dsu.port})"
             self._dsu_item.state = 1

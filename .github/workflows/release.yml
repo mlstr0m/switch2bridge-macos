@@ -10,6 +10,11 @@ on:
       tag:
         description: "Tag to create, e.g. v1.3.0 (must match APP_VERSION)"
         required: true
+      hardware_validated:
+        description: "Physical USB/BLE tests and packaging done (required for release)"
+        type: boolean
+        required: true
+        default: false
       title:
         description: "Release title (defaults to the tag)"
         required: false
@@ -19,7 +24,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -31,8 +36,10 @@ jobs:
       - name: Check tag, version and notes
         env:
           TAG: ${{ inputs.tag }}
+          HARDWARE_VALIDATED: ${{ inputs.hardware_validated }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          test "$HARDWARE_VALIDATED" = "true" || { echo "::error::Hardware validation is required"; exit 1; }
           VERSION=$(sed -n 's/^APP_VERSION = "\(.*\)".*/\1/p' Switch2Bridge.py)
           if [ "$TAG" != "v$VERSION" ]; then
             echo "::error::tag $TAG does not match APP_VERSION $VERSION"; exit 1
@@ -42,12 +49,16 @@ jobs:
           fi
           test -f ".github/release-notes/$TAG.md" \
             || { echo "::error::missing .github/release-notes/$TAG.md"; exit 1; }
+          if grep -qi "candidate" ".github/release-notes/$TAG.md"; then
+            echo "::error::Finalize candidate release notes before public distribution"; exit 1
+          fi
 
       - name: Tests
         run: |
           pip install -r requirements.txt
           python tests/test_bridge.py
           python tests/test_dsu.py
+          python tests/test_usb.py
 
       - name: Build DMG
         run: ./build_dmg.sh

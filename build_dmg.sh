@@ -42,6 +42,11 @@ pip install -r requirements-build.txt -q
 
 echo "   ✓ Dependencies installed"
 
+# Build the verified official source; do not rely on Homebrew bottle targets.
+./scripts/build_libusb.sh
+export S2B_LIBUSB="$(pwd)/third_party_build/prefix/lib/libusb-1.0.0.dylib"
+python scripts/collect_notices.py
+
 # ─────────────────────────────────────────────────────────────
 # 3. Build .app
 # ─────────────────────────────────────────────────────────────
@@ -76,6 +81,11 @@ mkdir -p "$DMG_TMP"
 
 # Copy app
 cp -R "dist/${APP_NAME}.app" "$DMG_TMP/"
+# Notices and exact LGPL source are also retained inside the .app bundle.
+cp -R "third_party_build/Notices" "$DMG_TMP/ThirdParty"
+test -f "dist/${APP_NAME}.app/Contents/Frameworks/libusb-1.0.0.dylib"
+test -f "dist/${APP_NAME}.app/Contents/Resources/Notices/libusb-1.0.30.tar.bz2"
+test -n "$(find "dist/${APP_NAME}.app" -name hid.so -print -quit)"
 
 # Symlink to Applications
 ln -s /Applications "$DMG_TMP/Applications"

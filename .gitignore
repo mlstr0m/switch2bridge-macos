@@ -20,3 +20,5 @@ env/
 # Editors
 .vscode/
 .idea/
+
+third_party_build/

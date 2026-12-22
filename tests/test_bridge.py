@@ -9,6 +9,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import Switch2Bridge as S2B
 
+# These historical tests are BLE-only. Never enumerate or claim real USB.
+S2B.ControllerBridge.usb_allowed = lambda self: False
+
 # --- record key presses instead of sending them ---
 events = []
 S2B.keyboard.press = lambda k: events.append(("press", k))

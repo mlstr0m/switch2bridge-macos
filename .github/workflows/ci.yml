@@ -20,7 +20,7 @@ jobs:
 
   test:
     name: Headless tests (Python ${{ matrix.python-version }})
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -43,9 +43,12 @@ jobs:
       - name: DSU server tests (cemuhook protocol over UDP)
         run: python tests/test_dsu.py
 
+      - name: USB and transport selection tests
+        run: python tests/test_usb.py
+
   build:
     name: Build .app + DMG
-    runs-on: macos-14
+    runs-on: macos-15
     needs: test
     # Building is slower — only on main and manual runs
     if: github.event_name != 'pull_request'

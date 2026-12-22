@@ -1,8 +1,8 @@
-# 🎮 Switch 2 Pro Controller — macOS BLE Bridge
+# 🎮 Switch 2 Pro Controller — macOS Bridge
 
 **The first working Bluetooth LE client for the Nintendo Switch 2 Pro Controller on macOS.**
 
-A menubar app that connects to the Switch 2 Pro Controller via BLE and makes it usable in emulators: as keyboard presses (Ryujinx) or as a true analog gamepad over DSU (Dolphin, Cemu).
+A menubar app that connects to the Switch 2 Pro Controller via BLE or wired USB (new experimental transport) and makes it usable in emulators: as keyboard presses (Ryujinx) or as a true analog gamepad over DSU (Dolphin, Cemu).
 
 **[⬇️ Download the latest release](https://github.com/mlstr0m/switch2bridge-macos/releases/latest)**
 
@@ -33,11 +33,38 @@ A menubar app that connects to the Switch 2 Pro Controller via BLE and makes it 
 - ✅ **Ryujinx compatible** — keyboard bridge for emulator support
 - ✅ **No pairing required** — bypasses macOS Bluetooth limitations
 - ✅ **Auto-reconnect** — if the controller sleeps or drops, the bridge retries for 60 s
+- 🧪 **Wired USB** — prefers one unambiguous wired Pro Controller 2 when connecting; falls back to Bluetooth. USB can deliver up to ~250 reports/s according to prior hardware measurements.
+- ✅ **Auto-connect on launch** — opt-in background discovery until disconnected manually; does not change the default manual behavior.
+- ✅ **Connection diagnostics** — transport type, rolling report rate and inter-report gaps in the menu.
 - ✅ **C button** — the Switch 2's new C button can be mapped
 - ✅ **Player LED** — player 1 light is set on connect (best effort)
 - ✅ **DSU server (cemuhook)** — true **analog sticks** in Dolphin, Cemu & other DSU clients, no driver needed
 - ✅ **Start at Login** — one click in the menubar (bundled .app, macOS 13+)
 - ✅ **Several controllers at once** — one instance per controller with `--config`, each pinned to its pad (see [Multi-controller](#multi-controller-and-multiple-instances))
+
+## Wired connection (1.5.0 candidate)
+
+Plug in one Nintendo Switch 2 Pro Controller with a data-capable USB-C
+cable, enable **Prefer wired USB** and select Connect Controller. The bridge tries USB first when
+**Prefer wired USB** is enabled, then falls back to BLE if no valid wired
+reports arrive. A BLE-pinned instance never claims a USB pad; if several
+physical USB controllers are present, the bridge skips USB rather than choose
+one arbitrarily. To change to wired from a connected BLE session, disconnect
+and reconnect; unplugging a wired controller triggers the existing reconnect
+loop. No explicit pairing-write command is sent; reconnection to the console after wired use still needs physical validation.
+
+Enable **Auto-connect on launch** to keep discovery running while the app is
+open. Manual Disconnect/Cancel stops the current session. You can turn it off
+again from the menu. The connection options persist in the existing mappings
+file. Both new options are opt-in, preserving the existing manual BLE behavior by default. In multi-controller setups, pin BLE addresses and leave USB disabled for BLE players so a charging second controller is not selected.
+From source, install the optional pyusb/hidapi packages and libusb runtime.
+The packaged app bundles libusb dynamically.
+
+Input-report rate and gap diagnostics describe arrivals at the bridge, not
+end-to-end gameplay latency. No guarantee of 250 Hz is implied for every cable
+or device. The USB path has automated tests using simulated hardware; a
+physical Pro Controller 2 needs to be tested before a stable release.
+No system-wide virtual gamepad, gyro, or rumble is claimed.
 
 ## 🤔 Why This Exists
 
@@ -45,7 +72,7 @@ The Nintendo Switch 2 Pro Controller (Product ID: `0x2069`) doesn't work with ma
 
 | Method | Status | Problem |
 |--------|--------|---------|
-| USB | ❌ | Stays silent until it receives a proprietary init sequence (not implemented here yet — see [#14](https://github.com/mlstr0m/switch2bridge-macos/issues/14)) |
+| USB | 🧪 | Optional new wired transport: initialization on the vendor interface and HID input. Hardware verification of this build pending. |
 | Bluetooth Classic | ❌ | macOS can't discover/pair with it |
 | Bluetooth LE | ✅ | Works with custom BLE client (this project) |
 
@@ -301,7 +328,7 @@ Frame format and addresses come from [kennethreitz's fork](https://github.com/ke
 | LED Control | 🧪 Player 1 only | Set once on connect through the command channel |
 | Rumble | ❌ Not implemented | Goes through the command/vibration channels, not `…c0f8` |
 | Motion/Gyro | ⚠️ Plumbing ready | DSU motion fields are sent (as zeros) — the gyro bytes in the BLE report are not decoded yet |
-| Native HID | ❌ Not implemented | Would need a DriverKit system extension (virtual gamepad), which requires a paid Apple Developer account to sign |
+| Native HID | ❌ Not implemented | A signed CoreHID virtual-device entitlement is another supported route; not implemented here. |
 
 ## 🤝 Contributing
 
@@ -319,6 +346,7 @@ Contributions welcome! Areas that need work:
 - Inspired by [SPro2Win](https://github.com/SquareDonut1/SPro2Win) (Windows)
 - Protocol reference from [Nintendo Switch Reverse Engineering](https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering)
 - Switch 2 BLE protocol: [ndeadly/switch2_controller_research](https://github.com/ndeadly/switch2_controller_research), [darthcloud & german77 (BlueRetro #1249)](https://github.com/darthcloud/BlueRetro/issues/1249)
+- USB protocol findings and hardware measurements: [Kenneth Reitz’s fork](https://github.com/kennethreitz/switch2bridge-macos/tree/01d9ce57) (MIT), with [Switch2Connect](https://github.com/TommyWabg/Switch2Connect) as a protocol reference only; command behavior cross-checked against the [SDL Switch 2 driver](https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_switch2.c) (zlib).
 - C/Capture fix, stick calibration and command channel findings: [issue #14](https://github.com/mlstr0m/switch2bridge-macos/issues/14) and [kennethreitz's fork](https://github.com/kennethreitz/switch2bridge-macos/tree/real-gamepad-output)
 
 ## 📄 License
