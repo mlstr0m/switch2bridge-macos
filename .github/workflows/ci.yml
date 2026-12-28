@@ -71,8 +71,8 @@ jobs:
 
   build:
     name: Build .app + DMG
-    runs-on: macos-26
-    needs: test
+    runs-on: macos-15
+    # Queue the build alongside tests. A release requires all jobs to succeed.
     # Building is slower — only on main and manual runs
     if: github.event_name != 'pull_request'
     steps:
