@@ -76,6 +76,11 @@ def audit(app, prepare):
         ):
             continue
         assert set(run("lipo", "-archs", p).split()) == {"arm64", "x86_64"}, p
+        # macOS treats Python extensions in Resources as data during deep signing.
+        if prepare and p.suffix == ".so":
+            run("codesign", "--force", "--sign", "-", p)
+        if not prepare:
+            run("codesign", "--verify", "--strict", "--all-architectures", p)
         for arch in ("arm64", "x86_64"):
             doc = run("otool", "-arch", arch, "-l", p)
             floor = re.findall(r"\bminos +([0-9.]+)", doc) or re.findall(

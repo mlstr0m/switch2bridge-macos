@@ -45,5 +45,6 @@ S2B_UNIVERSAL=1 S2B_VENV=.venv CI=true ./build_dmg.sh
 git diff --exit-code HEAD
 test -z "$(git status --porcelain)"
 codesign --verify --deep --strict "dist/Switch2 Bridge.app"
+python scripts/universal_audit.py "dist/Switch2 Bridge.app"
 hdiutil verify dist/Switch2Bridge-Installer.dmg
 shasum -a 256 dist/Switch2Bridge-Installer.dmg
