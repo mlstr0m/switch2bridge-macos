@@ -25,6 +25,7 @@ if not LIBUSB.is_file():
 
 OPTIONS = {
     'argv_emulation': False,
+    'excludes': ['Cython', 'tkinter', '_tkinter'],
     'iconfile': ICON,
     'plist': {
         'CFBundleName': 'Switch2 Bridge',

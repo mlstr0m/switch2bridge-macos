@@ -76,6 +76,12 @@ echo "   ✓ ${APP_NAME}.app"
 echo ""
 echo "📀 Creating DMG..."
 
+if [ "${S2B_UNIVERSAL:-0}" = 1 ]; then
+    python scripts/universal_audit.py "dist/${APP_NAME}.app" --prepare || exit 1
+    codesign --force --deep --sign - "dist/${APP_NAME}.app" || exit 1
+    codesign --verify --deep --strict "dist/${APP_NAME}.app" || exit 1
+fi
+
 DMG_TMP="dist/dmg_tmp"
 rm -rf "$DMG_TMP"
 mkdir -p "$DMG_TMP"
