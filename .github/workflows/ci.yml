@@ -19,46 +19,55 @@ jobs:
       - run: ruff check .
 
   test:
-    name: Headless tests (Python ${{ matrix.python-version }})
+    name: Headless tests (Python 3.10, 3.12, 3.13)
     runs-on: macos-15-intel
-    strategy:
-      fail-fast: false
-      matrix:
-        # oldest supported (bleak 3 needs 3.10+), the one the DMG ships, newest
-        python-version: ["3.10", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.10"
           cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Bridge tests (mappings, key dispatch, BLE lifecycle)
-        run: python tests/test_bridge.py
-
-      - name: DSU server tests (cemuhook protocol over UDP)
-        run: python tests/test_dsu.py
-
-      - name: USB and transport selection tests
-        run: python tests/test_usb.py
-
-      - name: macOS status and AppKit integration
+      - name: Test Python 3.10
         run: |
+          python -m pip install -r requirements.txt
+          python tests/test_bridge.py
+          python tests/test_dsu.py
+          python tests/test_usb.py
           python tests/test_system_status.py
           python tests/test_dashboard.py
           python tests/test_menu.py
-
-      - name: Check the isolated Swift report decoder against Python
-        if: matrix.python-version == '3.12'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Test Python 3.12
+        run: |
+          python -m pip install -r requirements.txt
+          python tests/test_bridge.py
+          python tests/test_dsu.py
+          python tests/test_usb.py
+          python tests/test_system_status.py
+          python tests/test_dashboard.py
+          python tests/test_menu.py
+      - name: Compare the isolated Swift decoder with Python
         working-directory: Prototype
         run: |
           python fixtures.py
           git diff --exit-code -- Tests/ReportKitTests/reports.json
           swift test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Test Python 3.13
+        run: |
+          python -m pip install -r requirements.txt
+          python tests/test_bridge.py
+          python tests/test_dsu.py
+          python tests/test_usb.py
+          python tests/test_system_status.py
+          python tests/test_dashboard.py
+          python tests/test_menu.py
 
   build:
     name: Build .app + DMG

@@ -161,10 +161,16 @@ class DashboardTests(unittest.TestCase):
             app.mappings.auto_connect = False
             app.bridge.is_connected = True
             self.assertTrue(app.bridge.keyboard_muted)
+            # Hold the last fixture sample fresh while AppKit animates the switch.
+            # A hosted Mac may take longer than the real 250 ms freshness window.
+            clock = [0.0]
+            app.bridge.report_rate.clock = lambda: clock[0]
             with patch.object(bridge, "keyboard") as keyboard:
                 for _ in range(3):
+                    clock[0] += 0.01
                     app.bridge._on_data(None, bytes([0, 0, 0, 0, 0, 0, 8, 128, 0, 8, 128]))
                 app._tick(None)
+                self.assertTrue(panel.mute.isEnabled())
                 panel.mute.performClick_(None)
                 self.assertFalse(app.bridge.keyboard_muted)
                 app.bridge._set_key("A", "z", True)
@@ -177,6 +183,12 @@ class DashboardTests(unittest.TestCase):
                 app.bridge._set_key("A", "z", True)
                 self.assertEqual(keyboard.press.call_count, 2)
                 app.bridge.release_all_keys()
+                app.bridge.set_keyboard_muted(True)
+                clock[0] += 1
+                app._tick(None)
+                self.assertFalse(panel.mute.isEnabled())
+                app._toggle_mute(None)
+                self.assertTrue(app.bridge.keyboard_muted)
             app.bridge.is_connected = False
             app._tick(None)
             self.assertTrue(app.bridge.keyboard_muted)
