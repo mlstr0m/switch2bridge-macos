@@ -209,6 +209,9 @@ check("not found -> thread exits", not br3._thread.is_alive())
 MockScanner.delay = 5.0
 br4 = S2B.ControllerBridge(mm)
 br4.connect()
+worker = br4._thread
+br4.connect()
+check("double connect keeps one active worker", br4._thread is worker and worker.is_alive())
 time.sleep(0.5)
 t0 = time.time()
 br4.disconnect(wait=True, timeout=4.0)
@@ -308,27 +311,42 @@ class Dev:
 MockScanner.result = {"AA:BB": (Dev(), Adv())}
 MockScanner.delay = 0.05
 
+mm.auto_connect = True
 br5 = S2B.ControllerBridge(mm)
 br5.connect()
 time.sleep(0.6)
 check("session connected", br5.is_connected and br5.controller_name == "Pro Controller (S2)")
 client = MockClient.instances[-1]
+events.clear()
 client.notify_cb(None, packet(b2=0x02))
 check("notify parsed while connected", br5.packet_count == 1)
 
 # unexpected drop -> reconnect
 client._connected = False
 time.sleep(0.4)
+check("link drop releases A", events == [("press", "z"), ("release", "z")], events)
 check("drop -> reconnecting notice", br5.last_notice and "reconnect" in br5.last_notice.lower(), br5.last_notice)
 time.sleep(0.6)
 check("auto-reconnected", br5.is_connected)
 check("reconnected notice", br5.last_notice and "Reconnected" in br5.last_notice, br5.last_notice)
 
+# Keyboard output must remain off after the transport recovers.
+check("drop disarms keyboard output", br5.keyboard_muted)
+events.clear()
+MockClient.instances[-1].notify_cb(None, packet(b2=0x02))
+check("automatic reconnect cannot type", not events, events)
+br5.set_keyboard_muted(False)
+
 # user disconnect -> clean stop, no reconnect
+events.clear()
+MockClient.instances[-1].notify_cb(None, packet(b2=0x02))
 br5.disconnect(wait=True, timeout=3.0)
+check("explicit disconnect releases A", events == [("press", "z"), ("release", "z")], events)
 check("user disconnect stops thread", not br5._thread.is_alive())
 check("no error after user disconnect", br5.last_error is None, br5.last_error)
 check("client disconnected", not MockClient.instances[-1].is_connected)
+
+mm.auto_connect = False
 
 # initial search keeps scanning: nothing on round 1, found on round 2
 print("== initial scan retry ==")
@@ -339,6 +357,11 @@ br6.connect()
 time.sleep(2.0)  # scan (0.05) + 1 s pause + scan + connect
 check("found on second scan round", br6.is_connected)
 check("no error during retry", br6.last_error is None, br6.last_error)
+manual_count = len(MockClient.instances)
+MockClient.instances[-1]._connected = False
+br6._thread.join(2)
+check("manual BLE drop stops without reconnect", not br6._thread.is_alive()
+      and len(MockClient.instances) == manual_count and not br6.is_reconnecting)
 br6.disconnect(wait=True, timeout=3.0)
 
 # scan error -> actionable messages
@@ -475,7 +498,7 @@ uuid, brr, _ = resolve(
 )
 check("short reports rejected", uuid is None, uuid)
 check("rejection explains next step",
-      brr.last_error and "bridge.log" in brr.last_error and "issues" in brr.last_error,
+      brr.last_error and "Copy Diagnostics" in brr.last_error and "issues" in brr.last_error and "bridge.log" not in brr.last_error,
       brr.last_error)
 
 # probe order: other known UUIDs, then same vendor block, then other vendor
@@ -566,16 +589,15 @@ br_unpinned = S2B.ControllerBridge(mcfg_unpinned)
 a_first, _ = asyncio.run(br_unpinned._find_controller())
 check("unpinned matches first controller", a_first == "pad-1-addr")
 
-# failing reconnect attempts must not spam last_error; only the final
-# give-up message surfaces
+# Watch mode reports a distinct connection error once and remains cancellable.
 print("== reconnect error spam ==")
 S2B.INITIAL_SCAN_WINDOW = 10.0
-S2B.RECONNECT_WINDOW = 2.0
 MockScanner.delay = 0.05
 MockScanner.queue = []
 MockScanner.result = {"AA:BB": (Dev(), Adv())}
+mm.auto_connect = True
 br8 = S2B.ControllerBridge(mm)
-br8.connect()
+br8.connect(watch=True)
 time.sleep(0.6)
 check("spam test: connected", br8.is_connected)
 
@@ -583,13 +605,20 @@ orig_connect = MockClient.connect
 async def _failing_connect(self):
     raise RuntimeError("nope")
 MockClient.connect = _failing_connect
-MockClient.instances[-1]._connected = False  # unexpected drop
-time.sleep(1.2)  # several failing reconnect attempts happen here
-check("no error surfaced while retrying", br8.last_error is None, br8.last_error)
-time.sleep(2.5)  # past the (shrunk) reconnect window
-check("final give-up error surfaced",
-      br8.last_error and "reconnect" in br8.last_error.lower(), br8.last_error)
-check("spam test: thread ended", not br8._thread.is_alive())
+MockClient.instances[-1]._connected = False
+deadline = time.monotonic() + 3
+while br8.last_error is None and time.monotonic() < deadline:
+    time.sleep(0.02)
+check("watch surfaces first failure", "nope" in (br8.take_error() or ""))
+attempt_count = len(MockClient.instances)
+deadline = time.monotonic() + 4
+while len(MockClient.instances) == attempt_count and time.monotonic() < deadline:
+    time.sleep(0.02)
+check("watch retries failed connection", len(MockClient.instances) > attempt_count)
+check("watch suppresses duplicate failures", br8.take_error() is None and br8.is_reconnecting)
+br8.disconnect(wait=True)
+check("cancelled reconnect exits", not br8._thread.is_alive() and not br8.is_reconnecting)
+mm.auto_connect = False
 MockClient.connect = orig_connect
 
 # a corrupt mappings.json must never be clobbered by the DSU toggle

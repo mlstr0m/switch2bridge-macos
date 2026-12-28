@@ -28,7 +28,7 @@ OPTIONS = {
     'iconfile': ICON,
     'plist': {
         'CFBundleName': 'Switch2 Bridge',
-        'CFBundleDisplayName': 'Switch2 Bridge',
+        'CFBundleDisplayName': 'Switch2Bridge',
         'CFBundleIdentifier': 'com.aureliendesert.switch2bridge',
         'CFBundleVersion': VERSION,
         'CFBundleShortVersionString': VERSION,
@@ -36,17 +36,18 @@ OPTIONS = {
         'LSMinimumSystemVersion': '13.0',
         'LSUIElement': True,  # Menubar only, no dock icon
         'NSBluetoothAlwaysUsageDescription': 
-            'Switch2 Bridge needs Bluetooth to connect to your controller.',
+            'Switch2Bridge needs Bluetooth to connect to your controller.',
         'NSBluetoothPeripheralUsageDescription': 
-            'Switch2 Bridge needs Bluetooth to connect to your controller.',
+            'Switch2Bridge needs Bluetooth to connect to your controller.',
         'NSAccessibilityUsageDescription': 
-            'Switch2 Bridge needs accessibility access to simulate keyboard input for games.',
+            'Switch2Bridge needs accessibility access to simulate keyboard input for games.',
     },
     'packages': ['bleak', 'pynput', 'rumps', 'objc', 'usb'],
     'frameworks': [str(LIBUSB)],
-    'resources': ['third_party_build/Notices'],
+    'resources': ['third_party_build/Notices', 'docs/controller.png',
+                  'docs/menu-idle.png', 'docs/menu-linked.png', 'docs/menu-search.png'],
     'includes': ['Foundation', 'AppKit', 'CoreBluetooth', 'ApplicationServices',
-                 'ServiceManagement', 'dsu_server', 'usb_transport', 'report_rate', 'hid'],
+                 'ServiceManagement', 'welcome', 'dashboard', 'system_status', 'dsu_server', 'usb_transport', 'report_rate', 'hid'],
 }
 
 setup(

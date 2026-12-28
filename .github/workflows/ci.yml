@@ -46,6 +46,20 @@ jobs:
       - name: USB and transport selection tests
         run: python tests/test_usb.py
 
+      - name: macOS status and AppKit integration
+        run: |
+          python tests/test_system_status.py
+          python tests/test_dashboard.py
+          python tests/test_menu.py
+
+      - name: Check the isolated Swift report decoder against Python
+        if: matrix.python-version == '3.12'
+        working-directory: Prototype
+        run: |
+          python fixtures.py
+          git diff --exit-code -- Tests/ReportKitTests/reports.json
+          swift test
+
   build:
     name: Build .app + DMG
     runs-on: macos-15

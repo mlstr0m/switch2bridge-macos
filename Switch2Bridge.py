@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Switch2 Bridge - macOS Menubar App
+Switch2Bridge - macOS Menubar App
 ==================================
 
 A clean menubar app to connect your Switch 2 Pro Controller
@@ -50,15 +50,6 @@ except ImportError:
     print("❌ pynput not installed — run: pip install pynput")
     sys.exit(1)
 
-AXIsProcessTrusted = None
-try:
-    from ApplicationServices import AXIsProcessTrusted
-except ImportError:
-    try:
-        from HIServices import AXIsProcessTrusted  # older pyobjc layout
-    except ImportError:
-        pass
-
 from dsu_server import DSUServer
 from report_rate import ReportRate
 from usb_transport import IDLE_TIMEOUT_S, USBTransport
@@ -78,7 +69,7 @@ except ImportError:
 # CONSTANTS
 # ============================================================
 
-APP_NAME = "Switch2 Bridge"
+APP_NAME = "Switch2Bridge"
 APP_VERSION = "1.5.0"  # single source of truth — read by setup_app.py & build_dmg.sh
 INPUT_CHAR_UUID = "7492866c-ec3e-4619-8258-32755ffcc0f9"
 # …f8 streams the input reports of an AU-market controller that has no …f9
@@ -144,8 +135,6 @@ CONNECT_TIMEOUT = 15.0
 # Keep scanning this long on the first search — pairing-mode advertising is
 # easy to miss with a single short window
 INITIAL_SCAN_WINDOW = 30.0
-# After an unexpected drop, keep trying to reconnect for this long
-RECONNECT_WINDOW = 60.0
 
 CONFIG_DIR = Path.home() / "Library" / "Application Support" / "Switch2Bridge"
 MAPPINGS_FILE = CONFIG_DIR / "mappings.json"
@@ -483,7 +472,7 @@ class Mappings:
             )
             enabled = True
         self.dsu_enabled = enabled
-        self.dsu_host = str(dsu.get("host", "127.0.0.1"))
+        self.dsu_host = str(dsu.get("host", "127.0.0.1")).strip() or "127.0.0.1"
         if not self._is_loopback(self.dsu_host):
             warnings.append(
                 f"DSU server listens on {self.dsu_host}: other machines on the "
@@ -598,7 +587,7 @@ class Mappings:
         if len(value) == 1:
             # "Z" would be typed as shift+z by pynput; games expect the bare keycode
             if value != value.lower():
-                log.info("normalizing key %r to %r", value, value.lower())
+                log.info("normalizing uppercase mapping")
             return value.lower()
         raise ValueError(
             f"unknown key {value!r} (use a single character, null, or one of {sorted(cls.SPECIAL_KEYS)})"
@@ -636,6 +625,8 @@ class ControllerBridge:
         # it while one of them is still down). Reentrant: _set_stick_key
         # holds it across its read of _source_keys and the _set_key call.
         self._key_lock = threading.RLock()
+        self.keyboard_muted = False
+        self.input_sample = None
         self._source_keys = {}   # source name -> key currently held
         self._key_refs = {}      # key -> number of sources holding it
         self._client = None
@@ -705,6 +696,8 @@ class ControllerBridge:
     def _set_key(self, source, key, active):
         """Press/release `key` on behalf of `source` (a button or stick direction)."""
         with self._key_lock:
+            if self.keyboard_muted:
+                return
             prev = self._source_keys.get(source)
             if active and key is not None:
                 if prev == key:
@@ -718,6 +711,19 @@ class ControllerBridge:
                     return
                 del self._source_keys[source]
                 self._release_ref(prev)
+
+    def _release_stale_input(self):
+        # Also runs when the main thread is occupied by a modal macOS prompt.
+        with self._key_lock:
+            if self._source_keys and self.input_sample and time.monotonic() - self.input_sample[0] > 2:
+                self.set_keyboard_muted(True)
+
+    def set_keyboard_muted(self, muted):
+        """Keep DSU streaming while suppressing all keyboard output."""
+        with self._key_lock:
+            self.keyboard_muted = muted
+            if muted:
+                self.release_all_keys()
 
     def release_all_keys(self):
         with self._key_lock:
@@ -745,8 +751,7 @@ class ControllerBridge:
         if len(data) < MIN_REPORT_LEN:
             return
 
-        self.packet_count += 1
-        self.report_rate.observe()
+
 
         b = self.mappings.buttons
         b2, b3, b4 = data[2], data[3], data[4]
@@ -794,6 +799,11 @@ class ControllerBridge:
         rx = cal.value('rx', rx_raw)
         ry = cal.value('ry', ry_raw)
 
+        # Publish one immutable sample only after successful decoding.
+        self.input_sample = (time.monotonic(), b2, b3, b4, lx, ly, rx, ry)
+        self.packet_count += 1
+        self.report_rate.observe()
+
         ls = self.mappings.left_stick
         rs = self.mappings.right_stick
 
@@ -826,16 +836,8 @@ class ControllerBridge:
     async def _find_controller(self, timeout=SCAN_TIMEOUT):
         """Returns (address, name) or (None, None)."""
         devices = await BleakScanner.discover(timeout=timeout, return_adv=True)
-        seen = []
         target_addr = (self.mappings.ble_address or "").strip().lower()
         for address, (device, adv) in devices.items():
-            mfr = ", ".join(
-                f"{cid:#06x}:{bytes(p).hex()}"
-                for cid, p in adv.manufacturer_data.items()
-            )
-            seen.append(
-                f"{device.name or '?'} [{address}] rssi={getattr(adv, 'rssi', '?')} [{mfr}]"
-            )
             if target_addr and address.lower() != target_addr:
                 continue
             # Primary: Nintendo company ID is the dict key in bleak's manufacturer_data
@@ -846,11 +848,8 @@ class ControllerBridge:
             # Fallback: some macOS BLE stacks expose name without manufacturer data
             if device.name and "Pro Controller" in device.name:
                 return address, device.name
-        # Diagnostic dump: this is what tells us why a controller wasn't matched
-        log.info(
-            "scan: no controller among %d device(s): %s",
-            len(seen), "; ".join(seen[:20]) or "none",
-        )
+        # Never retain bystanders' names, addresses, RSSI or payloads.
+        log.info("scan: no controller among %d device(s)", len(devices))
         return None, None
 
     # --- input characteristic resolution ---
@@ -992,10 +991,8 @@ class ControllerBridge:
 
         self.last_error = (
             "Connected, but no characteristic streamed readable input.\n"
-            "Retry once while moving the sticks — some revisions only report "
-            "on change.\nIf it keeps failing, the controller's BLE services "
-            f"were listed in {LOG_FILE}: please "
-            f"attach that log to a report at {ISSUES_URL}."
+            "Retry while moving a stick. If it still fails, share a redacted "
+            f"summary from Copy Diagnostics at {ISSUES_URL}."
         )
         return None
 
@@ -1113,16 +1110,20 @@ class ControllerBridge:
             await self._configure_controller(client)
 
             while not self._stop_event.is_set() and client.is_connected:
+                self._release_stale_input()
                 await asyncio.sleep(0.1)
             return True
         finally:
             accepting_reports = False  # late bleak callbacks cannot re-press a key
+            if notifying:
+                self.set_keyboard_muted(True)
             self.is_connecting = False
             self.is_connected = False
             self.controller_name = None
             self._client = None
             self.transport = None
             self.report_rate.reset()
+            self.input_sample = None
             if self.dsu is not None:
                 self.dsu.set_connected(False)
             self.release_all_keys()
@@ -1194,6 +1195,7 @@ class ControllerBridge:
             self.calibration.reset()
             self.calibration.apply_factory(*(decode_stick_block(b) for b in blocks))
             self.report_rate.reset()
+            self.input_sample = None
             self.transport = "USB"
             self.controller_name = "Switch 2 Pro Controller"
             self.is_connecting = False
@@ -1217,7 +1219,7 @@ class ControllerBridge:
                     last = time.monotonic()
                     self._on_data(None, packet)
                 elif time.monotonic() - last >= IDLE_TIMEOUT_S:
-                    log.info("USB input timed out; reconnecting")
+                    log.info("USB input timed out")
                     break
             return reached_stream
         except asyncio.CancelledError:
@@ -1226,6 +1228,8 @@ class ControllerBridge:
             log.exception("USB transport failed")
             return reached_stream
         finally:
+            if reached_stream:
+                self.set_keyboard_muted(True)
             # Clear state and keys before the first await: cancellation during
             # libusb/HID close must never leave input pressed or UI connected.
             self.is_connecting = False
@@ -1233,6 +1237,7 @@ class ControllerBridge:
             self.controller_name = None
             self.transport = None
             self.report_rate.reset()
+            self.input_sample = None
             if self.dsu is not None:
                 self.dsu.set_connected(False)
             self.release_all_keys()
@@ -1243,18 +1248,30 @@ class ControllerBridge:
         was_connected = False
         retry_delay = 1.0
         deadline = time.monotonic() + INITIAL_SCAN_WINDOW
+
+        def should_continue():
+            # Re-read consent after asynchronous work. A manual search can
+            # become a watch, but revoking a watch must end this worker.
+            nonlocal watch
+            enabled = self.mappings.auto_connect
+            if self._stop_event.is_set() or (watch and not enabled):
+                return False
+            watch = enabled
+            self._watch_retry = enabled
+            return True
+
         try:
-            while not self._stop_event.is_set():
-                watch = self.mappings.auto_connect
-                self._watch_retry = watch
+            while should_continue():
                 self.is_searching = True
                 self.packet_count = 0
-                if await self._usb_session(reconnected=was_connected):
-                    if self._stop_event.is_set():
+                wired = await self._usb_session(reconnected=was_connected)
+                if not should_continue():
+                    return
+                if wired:
+                    if not watch:
                         return
                     was_connected = True
                     retry_delay = 1.0
-                    deadline = time.monotonic() + RECONNECT_WINDOW
                     self.is_reconnecting = True
                     self.last_notice = "Wired controller disconnected — reconnecting…"
                     await asyncio.sleep(0.5)
@@ -1262,6 +1279,8 @@ class ControllerBridge:
                 try:
                     address, name = await self._find_controller()
                 except Exception as e:
+                    if not should_continue():
+                        return
                     log.warning("BLE scan failed: %s", e)
                     self.last_error = self._scan_error_message(e)
                     if not watch:
@@ -1272,7 +1291,7 @@ class ControllerBridge:
                     await asyncio.sleep(retry_delay)
                     continue
 
-                if self._stop_event.is_set():
+                if not should_continue():
                     return
 
                 streamed = False
@@ -1281,43 +1300,35 @@ class ControllerBridge:
                     streamed = await self._session(
                         address, name, reconnected=was_connected
                     )
-                    if not streamed and was_connected and not watch:
-                        # Still auto-retrying — keep the failure in the logs
-                        # only; a notification per attempt would spam the user.
-                        self.last_error = None
 
-                if self._stop_event.is_set():
+                if not should_continue():
                     return
 
                 if streamed:
-                    # Unexpected drop (controller slept, went out of range…):
-                    # retry for RECONNECT_WINDOW before giving up.
+                    if not watch:
+                        return
                     was_connected = True
                     retry_delay = 1.0
-                    deadline = time.monotonic() + RECONNECT_WINDOW
                     self.is_reconnecting = True
                     self.last_notice = "Controller disconnected — reconnecting…"
                     log.info("connection dropped, entering reconnect loop")
                     continue
 
-                if address and not was_connected and not watch:
+                if address and not watch:
                     # Found it but couldn't connect — surface and stop.
                     return
 
                 if not watch and time.monotonic() > deadline:
                     self.last_error = (
-                        "Could not reconnect to the controller."
-                        if was_connected else
-                        "Controller not found after 30 s. Hold the small pair "
-                        "button on the back until the LEDs sweep, while the "
-                        "search is running.\nNote: the controller will never "
-                        "appear in System Settings → Bluetooth — watch the "
-                        "menubar instead."
+                        "Controller not found after 30 s. Hold the small "
+                        "SYNC button until the lights flash during the search."
                     )
                     return
 
-                # keep is_searching set during the pause so the UI doesn't flicker
-                retry_delay = min(15.0, retry_delay * 2) if watch and address and not streamed else 1.0
+                # An unsuccessful BLE session cleared this flag. Keep Cancel
+                # available while the same worker waits for its next attempt.
+                self.is_searching = True
+                retry_delay = min(15.0, retry_delay * 2) if watch and address else 1.0
                 await asyncio.sleep(retry_delay)
         except asyncio.CancelledError:
             log.info("bridge task cancelled")
@@ -1394,60 +1405,125 @@ class Switch2BridgeApp(rumps.App):
     REFRESH_INTERVAL = 1.0
 
     def __init__(self):
-        super().__init__(APP_NAME, title="🎮", quit_button=None)
+        from Foundation import NSBundle
+        self.assets = Path(NSBundle.mainBundle().resourcePath())
+        if not (self.assets / "menu-idle.png").is_file():
+            self.assets = Path(__file__).parent / "docs"
+        super().__init__(APP_NAME, icon=str(self.assets / "menu-idle.png"), template=True, quit_button=None)
 
         self.mappings = Mappings()
         self.mappings.load()
         self.dsu = DSUServer(self.mappings.dsu_host, self.mappings.dsu_port)
         self.bridge = ControllerBridge(self.mappings, self.dsu)
 
+        # Keyboard output requires an explicit choice for each live connection.
+        self.bridge.set_keyboard_muted(True)
+        self.welcome = None
+        self._welcome_pending = False
+        self._manual_stop = False
+        self._activity = None
         # Long-lived menu items
+        self.dashboard = None
+        self.open_on_launch = False
+        self._dashboard_item = rumps.MenuItem("Details…", callback=self._show_dashboard, key="d")
         self._status_item = rumps.MenuItem("○ Not connected")
         self._detail_item = rumps.MenuItem(" ")
         self._action_item = rumps.MenuItem("Connect Controller", callback=self._on_action)
+        self._mute_item = rumps.MenuItem("Keyboard Output", callback=self._toggle_mute)
         self._mapping_item = rumps.MenuItem("Button Mapping…", callback=self._show_mapping)
-        self._reveal_item = rumps.MenuItem("Edit mappings file…", callback=self._reveal_mappings)
-        self._reload_item = rumps.MenuItem("Reload mappings", callback=self._reload_mappings)
+        self._reveal_item = rumps.MenuItem("Show Mappings File", callback=self._reveal_mappings)
+        self._reload_item = rumps.MenuItem("Reload Mappings", callback=self._reload_mappings)
         self._dsu_item = rumps.MenuItem("DSU server", callback=self._toggle_dsu)
         self._usb_item = rumps.MenuItem("Prefer wired USB", callback=self._toggle_usb)
         self._auto_item = rumps.MenuItem("Auto-connect on launch", callback=self._toggle_auto)
         self._login_item = rumps.MenuItem("Start at Login", callback=self._toggle_login)
-        self._logs_item = rumps.MenuItem("Open logs…", callback=self._open_logs)
+        self._diagnostics_item = rumps.MenuItem("Copy Diagnostics", callback=self._copy_diagnostics)
+        self._logs_item = rumps.MenuItem("Open Logs…", callback=self._open_logs)
         self._version_item = rumps.MenuItem(f"{APP_NAME} v{APP_VERSION}")
-        self._quit_item = rumps.MenuItem("Quit", callback=self._on_quit)
+        self._quit_item = rumps.MenuItem("Quit", callback=self._on_quit, key="q")
 
+        self._test_item = rumps.MenuItem("Input Test…", callback=self._show_test, key="t")
+        self._settings_item = rumps.MenuItem("Settings…", callback=self._show_settings, key=",")
+        self._options_item = rumps.MenuItem("Options")
+        self._options_item.update([
+            self._login_item, self._auto_item, self._usb_item, self._dsu_item, None,
+            self._mapping_item, self._reveal_item, self._reload_item, None,
+            self._diagnostics_item, self._logs_item, self._version_item,
+        ])
         self.menu = [
-            self._status_item,
-            self._detail_item,
-            None,
-            self._action_item,
-            None,
-            self._mapping_item,
-            self._reveal_item,
-            self._reload_item,
-            None,
-            self._dsu_item,
-            self._usb_item,
-            self._auto_item,
-            self._login_item,
-            self._logs_item,
-            None,
-            self._version_item,
-            self._quit_item,
+            self._status_item, self._detail_item, None,
+            self._action_item, self._mute_item, None,
+            self._test_item, self._settings_item, self._dashboard_item, self._options_item,
+            None, self._quit_item,
         ]
+        self._mute_item._menuitem.setToolTip_("Send mapped keys to the focused app until the connection ends.")
         self._sync_dsu()
         self._sync_connection_preferences()
         self._sync_login_item()
 
-        self._last_state = None
-        self._accessibility_checked = False
+        self._started = False
         # Short error shown in the dropdown while idle — notifications are
         # unreliable when running from source, the menu is always visible
         self._idle_note = None
-        self._apply_state('idle')
+        self._refresh_menu()
 
         self._timer = rumps.Timer(self._tick, self.REFRESH_INTERVAL)
         self._timer.start()
+        # Continue refreshing safety state while AppKit tracks the status menu.
+        from AppKit import NSEventTrackingRunLoopMode, NSRunLoop
+        NSRunLoop.currentRunLoop().addTimer_forMode_(self._timer._nstimer, NSEventTrackingRunLoopMode)
+        self._resume = False
+        self._sleeping = False
+        rumps.events.on_sleep.register(self._sleep)
+        rumps.events.on_wake.register(self._wake)
+        rumps.events.before_quit.register(self._shutdown)
+
+    def _show_dashboard(self, _):
+        self._open_page(0)
+
+    def _show_test(self, _):
+        self._open_page(1)
+
+    def _show_settings(self, _):
+        self._open_page(2)
+
+    def _open_page(self, page):
+        if self.dashboard is None:
+            from dashboard import Dashboard
+            self.dashboard = Dashboard(self)
+        self.dashboard.tabs.setSelectedSegment_(page)
+        self.dashboard.show()
+        self._refresh_menu()
+        log.info("dashboard visible=%s", self.dashboard.window.isVisible())
+
+    def finish_welcome(self, connect, auto):
+        from Foundation import NSUserDefaults
+        self._welcome_pending = False
+        NSUserDefaults.standardUserDefaults().setBool_forKey_(True, "Switch2BridgeFirstRunComplete")
+        if connect:
+            if auto != self.mappings.auto_connect:
+                self.mappings.set_connection_preference("auto_connect", auto)
+                self._sync_connection_preferences()
+            if self._current_state() == "idle":
+                self._on_action(None)
+
+    def _sleep(self):
+        if not self._sleeping:
+            self._resume = (not self._manual_stop and self.mappings.auto_connect
+                            and self._current_state() not in ("idle", "stopping"))
+            self._sleeping = True
+            self.bridge.set_keyboard_muted(True)
+            self.bridge.disconnect()
+
+    def _wake(self):
+        self._sleeping = False
+
+    def _shutdown(self):
+        self._resume = False
+        self.bridge.set_keyboard_muted(True)
+        self.bridge.disconnect(wait=True, timeout=2.0)
+        self.bridge.release_all_keys()
+        self.dsu.stop()
 
     # --- state machine ---
 
@@ -1464,100 +1540,126 @@ class Switch2BridgeApp(rumps.App):
             return 'searching'
         return 'idle'
 
-    def _apply_state(self, state):
-        if state == 'searching':
-            self.title = "🔍"
-            self._status_item.title = "Searching…"
-            self._detail_item.title = " "
-            self._action_item.title = "Cancel"
-            self._action_item.set_callback(self._on_action)
-        elif state == 'connecting':
-            self.title = "🔗"
-            self._status_item.title = "Connecting…"
-            self._detail_item.title = " "
-            self._action_item.title = "Cancel"
-            self._action_item.set_callback(self._on_action)
-        elif state == 'reconnecting':
-            self.title = "🔍"
-            self._status_item.title = "Reconnecting…"
-            self._detail_item.title = " "
-            self._action_item.title = "Cancel"
-            self._action_item.set_callback(self._on_action)
-        elif state == 'connected':
-            self.title = "🟢"
-            self._status_item.title = f"✓ {self.bridge.controller_name or 'Controller'}"
-            self._detail_item.title = f"   {self.bridge.packet_count} pkts"
-            self._action_item.title = "Disconnect"
-            self._action_item.set_callback(self._on_action)
-        elif state == 'stopping':
-            self.title = "🎮"
-            self._status_item.title = "Stopping…"
-            self._detail_item.title = " "
-            self._action_item.title = "Stopping…"
-            self._action_item.set_callback(None)  # disabled
-        else:  # idle
-            self.title = "🎮"
-            self._status_item.title = "○ Not connected"
-            self._detail_item.title = " "
-            self._action_item.title = "Connect Controller"
-            self._action_item.set_callback(self._on_action)
-        self._last_state = state
+    def _refresh_menu(self):
+        import system_status
+        from dashboard import presentation
+        permissions = system_status.permissions()
+        state = self._current_state()
+        wired = self.bridge.usb_allowed()
+        rate = self.bridge.report_rate.snapshot()[0] if state == "connected" else 0
+        receiving = state == "connected" and rate > 0
+        trusted = permissions["keyboard"] == "Allowed"
+        testing = self.dashboard and self.dashboard.testing
+        sample = self.bridge.input_sample
+        stale = not sample or time.monotonic() - sample[0] > 2
+        if not self.bridge.keyboard_muted and (state != "connected" or stale or not trusted or testing):
+            self.bridge.set_keyboard_muted(True)
+        title, hint, action = presentation(
+            state, self.bridge.transport, rate, self._idle_note, self.mappings.auto_connect,
+            wired, permissions["bluetooth"])
+        denied = state == "idle" and not wired and permissions["bluetooth"] == "Denied"
+        restricted = state == "idle" and not wired and permissions["bluetooth"] == "Restricted"
+        icon = "linked" if receiving else "idle" if state in ("idle", "stopping") else "search"
+        if icon != self._activity:
+            self.icon = str(self.assets / f"menu-{icon}.png")
+            self._activity = icon
+        self._status_item.title = "Switch 2 Pro Controller"
+        if state == "connected":
+            detail = f"{self.bridge.transport or 'Bridge'} · {title}"
+        elif state == "idle" and not denied and not restricted and not self._idle_note:
+            detail = "Not connected"
+        elif state == "searching" and not self._idle_note and not wired:
+            detail = "Searching… Hold SYNC until the lights flash"
+        else:
+            detail = title
+        self._detail_item.title = detail
+        self._detail_item._menuitem.setToolTip_(hint)
+        self._action_item.title = "Bluetooth Settings…" if denied else action
+        self._action_item.set_callback(None if restricted or state == "stopping" else
+                                       self._open_bluetooth if denied else self._on_action)
+        self._mute_item.title = ("Keyboard Off During Test" if testing else
+                                 "Keyboard Output" if trusted else "Allow Keyboard Access…")
+        self._mute_item.state = int(not self.bridge.keyboard_muted)
+        self._mute_item.set_callback(None if testing or (trusted and not receiving and self.bridge.keyboard_muted) else self._toggle_mute)
+        status = getattr(getattr(self, "_nsapp", None), "nsstatusitem", None)
+        if status is not None:
+            button = status.button()
+            button.setAccessibilityLabel_(f"{APP_NAME}, {detail}")
+            button.setToolTip_(f"{APP_NAME} · {detail}")
+
+    @staticmethod
+    def _open_bluetooth(_):
+        from dashboard import Dashboard
+        Dashboard.settings("Bluetooth")
 
     def _tick(self, _):
         """Runs every REFRESH_INTERVAL on the main thread."""
-        if not self._accessibility_checked:
-            self._accessibility_checked = True
-            self._check_accessibility()
+        if self._sleeping:
+            return
+        if self._resume and self._current_state() == "idle":
+            self._resume = False
+            if self.mappings.auto_connect and not self._manual_stop:
+                self.bridge.connect(watch=True)
+        if not self._started:
+            self._started = True
+            from Foundation import NSUserDefaults
+            defaults = NSUserDefaults.standardUserDefaults()
+            if self.open_on_launch:
+                self._show_dashboard(None)
+            elif not defaults.boolForKey_("Switch2BridgeFirstRunComplete"):
+                from welcome import Welcome
+                self.welcome = Welcome(self)
+                self._welcome_pending = True
+                self.welcome.show()
+                log.info("welcome visible=%s", self.welcome.window.isVisible())
             self._surface_mappings_messages()
-            if self.mappings.auto_connect:
+            if self.mappings.auto_connect and not self._welcome_pending and not self._manual_stop:
                 self.bridge.connect(watch=True)
 
         err = self.bridge.take_error()
         if err:
             log.warning("user-visible bridge error: %s", err)
-            self._idle_note = err.splitlines()[0][:70]
-            self._notify("Connection failed", err)
+            self._idle_note = err.splitlines()[0]
 
         notice = self.bridge.take_notice()
         if notice:
             log.info("user-visible bridge notice: %s", notice)
-            self._notify("Controller", notice)
 
         if self.dsu.last_error:
             err = self.dsu.last_error
             self.dsu.last_error = None
             log.warning("user-visible DSU error: %s", err)
-            self._notify("DSU server", err)
 
         state = self._current_state()
-        if state != self._last_state:
-            self._apply_state(state)
-        if state == 'idle' and self._idle_note:
-            self._detail_item.title = f"   ⚠️ {self._idle_note}"
-        elif state == 'connected':
-            # Stable rolling measured input rate, not an end-to-end latency claim.
-            rate, p50, max_gap = self.bridge.report_rate.snapshot()
-            detail = f"   {self.bridge.transport or 'BLE'} · {rate:.0f} reports/s"
-            if max_gap:
-                detail += f" · gap {p50:.1f} ms (max {max_gap:.0f})"
-            if self.bridge.calibration.from_factory:
-                detail += " · sticks calibrated"
-            if self.dsu.running:
-                n = self.dsu.client_count()
-                if n:
-                    detail += f" · DSU: {n} client{'s' if n > 1 else ''}"
-            self._detail_item.title = detail
+        if state == "connected":
+            self._idle_note = None
+        if self.dashboard and self.dashboard.window.isVisible():
+            self.dashboard.refresh()
+        self._refresh_menu()
 
     # --- actions ---
 
-    def _on_action(self, _):
+    def _on_action(self, sender):
+        self._resume = False
         state = self._current_state()
         if state == 'idle':
+            # A stale Cancel or Disconnect click must never start a new scan.
+            if sender is not None:
+                label = sender.title if sender is self._action_item else sender.title()
+                if label in ("Cancel", "Disconnect", "Stop"):
+                    self._manual_stop = True
+                    self._idle_note = None
+                    self._tick(None)
+                    return
             if not self.bridge.usb_allowed() and not self._check_bluetooth():
                 return
+            self._manual_stop = False
             self._idle_note = None
             self.bridge.connect(watch=self.mappings.auto_connect)
         elif state != 'stopping':
+            self._manual_stop = True
+            self.bridge.set_keyboard_muted(True)
+            self._idle_note = None
             self.bridge.disconnect()
         self._tick(None)
 
@@ -1607,11 +1709,27 @@ class Switch2BridgeApp(rumps.App):
         self._sync_connection_preferences()
         self._surface_mappings_messages()
         if ok:
-            self._notify("Mappings reloaded", f"Loaded from {MAPPINGS_FILE.name}")
+            log.info("Mappings reloaded")
 
     def _sync_connection_preferences(self):
+        pinned = self.mappings.ble_address is not None
+        self._usb_item.title = "USB unavailable (Bluetooth profile)" if pinned else "Prefer wired USB"
+        self._usb_item.set_callback(None if pinned else self._toggle_usb)
         self._usb_item.state = int(self.mappings.prefer_usb)
         self._auto_item.state = int(self.mappings.auto_connect)
+
+    def _toggle_mute(self, _):
+        if self.dashboard and self.dashboard.testing:
+            return
+        import system_status
+        if not self.bridge.keyboard_muted:
+            self.bridge.set_keyboard_muted(True)
+        elif system_status.permissions()["keyboard"] != "Allowed":
+            from dashboard import Dashboard
+            Dashboard.settings("Accessibility")
+        elif self.bridge.is_connected and self.bridge.report_rate.snapshot()[0] > 0:
+            self.bridge.set_keyboard_muted(False)
+        self._refresh_menu()
 
     def _toggle_usb(self, _):
         self.mappings.set_connection_preference("prefer_usb", not self.mappings.prefer_usb)
@@ -1620,9 +1738,12 @@ class Switch2BridgeApp(rumps.App):
     def _toggle_auto(self, _):
         self.mappings.set_connection_preference("auto_connect", not self.mappings.auto_connect)
         self._sync_connection_preferences()
-        if self.mappings.auto_connect and self._current_state() == 'idle':
+        if self.mappings.auto_connect and not self._welcome_pending and self._current_state() == 'idle':
+            self._manual_stop = False
             self.bridge.connect(watch=True)
-        elif not self.mappings.auto_connect and self._current_state() in ('searching', 'reconnecting'):
+        elif not self.mappings.auto_connect and self._current_state() in ('searching', 'reconnecting', 'connecting'):
+            self._resume = False
+            self._idle_note = None
             self.bridge.disconnect()
 
     def _toggle_dsu(self, _):
@@ -1644,8 +1765,8 @@ class Switch2BridgeApp(rumps.App):
             self._dsu_item.title = f"DSU server ({self.dsu.host}:{self.dsu.port})"
             self._dsu_item.state = 1
         else:
-            self._dsu_item.title = "DSU server"
-            self._dsu_item.state = 0
+            self._dsu_item.title = "DSU server · Could not start" if m.dsu_enabled else "DSU server"
+            self._dsu_item.state = int(m.dsu_enabled)
 
     def _login_service(self):
         """SMAppService for the main app, or None when unavailable.
@@ -1691,7 +1812,25 @@ class Switch2BridgeApp(rumps.App):
             )
         self._sync_login_item()
 
+    def _copy_diagnostics(self, _):
+        from AppKit import NSPasteboard, NSPasteboardTypeString
+        from system_status import diagnostic_summary
+        board = NSPasteboard.generalPasteboard()
+        summary = diagnostic_summary(self, APP_VERSION)
+        board.clearContents()
+        if not board.setString_forType_(summary, NSPasteboardTypeString):
+            rumps.alert(title="Copy failed", message="Clipboard unavailable.", ok="OK")
+            return False
+        return True
+
     def _open_logs(self, _):
+        if rumps.alert(
+            title="Open local logs?",
+            message="Logs may contain device identifiers, paths and error details. "
+                    "For support, use Copy Diagnostics to omit personal details.",
+            ok="Open Folder", cancel="Cancel",
+        ) != 1:
+            return
         try:
             subprocess.Popen(["open", str(LOG_DIR)])
         except Exception as e:
@@ -1700,37 +1839,7 @@ class Switch2BridgeApp(rumps.App):
 
     def _on_quit(self, _):
         log.info("quitting")
-        self.bridge.disconnect(wait=True, timeout=2.0)
-        # Belt & suspenders: never leave a key logically held after exit
-        self.bridge.release_all_keys()
-        self.dsu.stop()
-        rumps.quit_application()
-
-    # --- startup checks ---
-
-    def _check_accessibility(self):
-        if AXIsProcessTrusted is None:
-            return
-        if not AXIsProcessTrusted():
-            log.warning("Accessibility permission not granted")
-            clicked_ok = rumps.alert(
-                title="Accessibility Required",
-                message=(
-                    f"{APP_NAME} needs Accessibility access to simulate keyboard "
-                    "input.\n\n"
-                    "Grant access in:\n"
-                    "System Settings → Privacy & Security → Accessibility\n\n"
-                    "You may need to quit and relaunch after granting access."
-                ),
-                ok="Open System Settings",
-                cancel="Later",
-            )
-            if clicked_ok == 1:
-                subprocess.Popen([
-                    "open",
-                    "x-apple.systempreferences:com.apple.preference.security"
-                    "?Privacy_Accessibility",
-                ])
+        rumps.quit_application()  # before_quit handles cleanup on every exit path
 
     def _check_bluetooth(self):
         """Return False (and explain) when Bluetooth permission is denied.
@@ -1743,7 +1852,11 @@ class Switch2BridgeApp(rumps.App):
             auth = int(CBManager.authorization())
         except Exception:
             return True  # can't check — let the scan surface any error
-        if auth in (1, 2):
+        if auth == 1:
+            rumps.alert(title="Bluetooth restricted",
+                        message="This Mac restricts Bluetooth access. Contact your administrator.", ok="OK")
+            return False
+        if auth == 2:
             log.warning("Bluetooth permission denied (auth=%s)", auth)
             clicked_ok = rumps.alert(
                 title="Bluetooth Permission Required",
@@ -1751,9 +1864,8 @@ class Switch2BridgeApp(rumps.App):
                     f"macOS is blocking Bluetooth access for {APP_NAME}.\n\n"
                     "Grant it in:\n"
                     "System Settings → Privacy & Security → Bluetooth\n\n"
-                    "⚠️ When running from source, the permission belongs to "
-                    "Terminal (or your Python interpreter) — enable that entry, "
-                    "then relaunch."
+                    + ("" if getattr(sys, "frozen", False) else
+                       "For a source run, allow Terminal or your Python interpreter, then relaunch.")
                 ),
                 ok="Open System Settings",
                 cancel="Later",
@@ -1804,6 +1916,7 @@ def _parse_args(argv):
         help="Path to the mappings JSON to load instead of the default "
              f"({MAPPINGS_FILE}). Created with defaults if it does not exist.",
     )
+    parser.add_argument("--dashboard", action="store_true", help="Show the dashboard on launch.")
     # macOS launcher / py2app passes -psn_0_XXXXXX (Process Serial Number).
     # Keep -psn_* out while rejecting any other unknown arguments or typos.
     clean_argv = [a for a in argv if not (a.startswith("-psn_") or a == "-psn")]
@@ -1824,4 +1937,6 @@ if __name__ == "__main__":
     print(f"   Mappings: {MAPPINGS_FILE}")
     print(f"   Logs:     {LOG_FILE}\n")
     log.info("starting %s", APP_NAME)
-    Switch2BridgeApp().run()
+    application = Switch2BridgeApp()
+    application.open_on_launch = _args.dashboard
+    application.run()

@@ -32,10 +32,11 @@ echo "   ✓ Python 3"
 echo ""
 echo "📦 Setting up virtual environment..."
 
-if [ ! -d "venv" ]; then
-    python3 -m venv venv
+venv_dir="${S2B_VENV:-venv}"
+if [ ! -d "$venv_dir" ]; then
+    python3 -m venv "$venv_dir"
 fi
-source venv/bin/activate
+source "$venv_dir/bin/activate"
 
 pip install --upgrade pip -q
 pip install -r requirements-build.txt -q
@@ -103,12 +104,15 @@ Switch2 Bridge - Installation
      Privacy & Security → "Open Anyway", then confirm
    - macOS 13-14: Right-click → Open
 
-3. Grant Bluetooth and Accessibility permissions
-   when macOS prompts you
+3. Choose Connect in the welcome window or menu bar, allow
+   Bluetooth when prompted and hold SYNC until the lights flash.
 
-4. Click 🎮 in the menu bar to connect your
-   Switch 2 Pro Controller
+4. Keyboard output starts off. For keyboard control, grant
+   Accessibility and enable Keyboard Output while receiving
+   input. Mapped keys go to the focused app. DSU works separately.
 
+5. USB is experimental. Physical BLE/USB reconnection and game
+   behavior on this version still need controller testing.
 
 Ryujinx Configuration:
   Settings → Input → Keyboard → Pro Controller

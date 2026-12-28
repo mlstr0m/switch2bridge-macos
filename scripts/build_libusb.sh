@@ -15,10 +15,12 @@ if [ ! -d "$root/libusb-$version" ]; then
     tar -xjf "$archive" -C "$root"
 fi
 prefix="$root/prefix"
-if [ ! -f "$prefix/lib/libusb-1.0.0.dylib" ]; then
+if [ ! -f "$prefix/lib/libusb-1.0.0.dylib" ] || grep -q '^#define HAVE_PIPE2 1' "$root/libusb-$version/config.h"; then
     (
         cd "$root/libusb-$version"
         export MACOSX_DEPLOYMENT_TARGET=13.0
+        # SDK 27 exposes pipe2 even for older deployment targets.
+        export ac_cv_func_pipe2=no
         ./configure --prefix="$prefix" --disable-static --enable-shared --disable-examples-build --disable-tests-build
         make -j"$(sysctl -n hw.logicalcpu)"
         make install

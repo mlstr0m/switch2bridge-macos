@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import Switch2Bridge as bridge
@@ -211,6 +211,7 @@ class AsyncUSBTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bridge, 'USBTransport', return_value=t):
             await b._connect_async()
         self.assertEqual(seen, ['BLE scan', 'BLE session'])
+        self.assertFalse(b.keyboard_muted, 'failed USB probe must preserve BLE output choice')
         t.close.assert_called_once()
 
     async def test_cancel_during_close_releases_keys_and_ui_first(self):
@@ -257,6 +258,7 @@ class AsyncUSBTests(unittest.IsolatedAsyncioTestCase):
                 await task
             keys.release.assert_any_call('z')
         self.assertEqual(finished, ["read", "close"])
+        self.assertTrue(b.keyboard_muted)
         self.assertFalse(b.is_connected)
 
     async def test_native_operations_same_thread_across_sessions(self):
@@ -264,6 +266,92 @@ class AsyncUSBTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(3):
             ids.append(await bridge.ControllerBridge._usb_call(threading.get_ident))
         self.assertEqual(len(set(ids)), 1)
+
+    async def test_drop_requires_live_consent_for_both_transports(self):
+        for wired in (False, True):
+            for initially_enabled in (False, True):
+                with self.subTest(wired=wired, initially_enabled=initially_enabled):
+                    b = self.make_bridge()
+                    b.mappings.auto_connect = initially_enabled
+                    b._find_controller = AsyncMock(return_value=("test", "Pro"))
+
+                    async def drop(*args, b=b, **kwargs):
+                        b.mappings.auto_connect = False
+                        return True
+
+                    b._usb_session = AsyncMock(side_effect=drop) if wired else AsyncMock(return_value=False)
+                    b._session = AsyncMock(side_effect=drop)
+                    await asyncio.wait_for(b._connect_async(), timeout=1)
+                    b._usb_session.assert_awaited_once()
+                    self.assertEqual(b._find_controller.await_count, int(not wired))
+                    self.assertEqual(b._session.await_count, int(not wired))
+                    self.assertFalse(b.is_reconnecting)
+                    self.assertFalse(b.is_searching)
+
+    async def test_no_connection_after_auto_connect_revoked_mid_scan(self):
+        b = self.make_bridge()
+        b.mappings.auto_connect = True
+        b.mappings.prefer_usb = False
+
+        async def scan():
+            b.mappings.auto_connect = False
+            return "test", "Pro"
+
+        b._find_controller = scan
+        b._session = AsyncMock()
+        await b._connect_async(watch=True)
+        b._session.assert_not_awaited()
+
+    async def test_enable_watch_while_manual_scan_is_pending(self):
+        b = self.make_bridge()
+        b.mappings.auto_connect = False
+        b.mappings.prefer_usb = False
+        delays = []
+
+        async def scan():
+            b.mappings.auto_connect = True
+            return "test", "Pro"
+
+        async def revoke_during_retry(delay):
+            delays.append(delay)
+            b.mappings.auto_connect = False
+
+        b._find_controller = scan
+        b._session = AsyncMock(return_value=False)
+        with patch.object(bridge.asyncio, "sleep", revoke_during_retry):
+            await b._connect_async()
+        self.assertEqual(delays, [2])
+        b._session.assert_awaited_once()
+
+    async def test_no_late_usb_fallback_after_stop(self):
+        b = self.make_bridge()
+        b.mappings.auto_connect = True
+
+        async def cancelled_open(**kwargs):
+            b.disconnect()
+            return False
+
+        b._usb_session = cancelled_open
+        b._find_controller = AsyncMock()
+        await b._connect_async(watch=True)
+        b._find_controller.assert_not_awaited()
+
+    async def test_failed_ble_session_stays_cancellable_during_backoff(self):
+        b = self.make_bridge()
+        b.mappings.auto_connect = True
+        b.mappings.prefer_usb = False
+        b._find_controller = AsyncMock(return_value=("fixture", "test"))
+        b._session = AsyncMock(return_value=False)
+
+        async def cancel_retry(delay):
+            self.assertEqual(delay, 2)
+            self.assertTrue(b.is_searching)
+            b.disconnect()
+
+        with patch.object(bridge.asyncio, "sleep", cancel_retry):
+            await b._connect_async()
+        b._session.assert_awaited_once()
+        self.assertFalse(b.is_searching)
 
     async def test_watch_error_visible_once_and_backoff(self):
         b = self.make_bridge()
