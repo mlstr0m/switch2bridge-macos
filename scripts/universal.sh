@@ -34,7 +34,7 @@ grep -E '^(setuptools|packaging|pip|cython)==' scripts/universal.lock > .venv/se
 python -m pip install --no-cache-dir --require-hashes --no-deps -r .venv/seed.txt
 python -m pip install --no-cache-dir --require-hashes --no-deps --no-build-isolation --no-binary=hidapi -r scripts/universal.lock
 python -m pip check
-lipo "$(python -c 'import hid;print(hid.__file__)')" -verify_arch arm64 x86_64
+python -c 'import hid,subprocess; assert set(subprocess.check_output(["lipo","-archs",hid.__file__]).split()) == {b"x86_64",b"arm64"}'
 export PIP_NO_INDEX=1
 ruff check .
 for suite in bridge dsu usb system_status dashboard menu; do
