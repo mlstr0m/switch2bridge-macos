@@ -37,7 +37,9 @@ The menus show simulated sessions on a neutral background. The first-run window 
 
 ## Install
 
-Use a Nintendo Switch 2 Pro Controller and a Mac running macOS Ventura 13 or later. The packaged app includes Python. Check the release notes for tested Mac models and macOS versions.
+Use a Nintendo Switch 2 Pro Controller and a Mac running macOS Ventura 13 or later. The Universal 2 disk image includes Python and targets Apple silicon and Intel. Launch testing used Apple silicon on macOS 27.3.1. Intel and macOS 13 were checked at the binary level only.
+
+Like 1.4.0, this app is ad hoc signed and not notarized. The hosted macOS build runner was unavailable, so 1.5.0 was built locally with the [locked Universal 2 recipe](docs/UNIVERSAL.md).
 
 1. Choose a disk image from [Releases](https://github.com/mlstr0m/switch2bridge-macos/releases). For `Switch2Bridge-v1.5.0.dmg`, run `shasum -a 256 ~/Downloads/Switch2Bridge-v1.5.0.dmg` and compare the result with the published checksum. Stop if the values differ.
 2. Quit any running copy, open the disk image and drag the app into **Applications**. Launch it from there. Finder may display **Switch2Bridge** while the filename remains `Switch2 Bridge.app`.
