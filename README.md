@@ -7,10 +7,16 @@
   Map buttons to keys or send analog input to a DSU-compatible emulator.
 </p>
 <p align="center">
-  <a href="https://github.com/mlstr0m/switch2bridge-macos/releases"><strong>Download for macOS</strong></a> ·
-  <a href="#install">Install</a> ·
-  <a href="#choose-an-output">Emulator setup</a> ·
-  <a href="#troubleshooting">Troubleshooting</a>
+  <a href="https://github.com/mlstr0m/switch2bridge-macos/releases/tag/v1.4.0"><strong>Download stable 1.4.0 for macOS</strong></a> ·
+  <a href="https://github.com/mlstr0m/switch2bridge-macos/blob/v1.4.0/README.md#-usage">1.4.0 user guide</a>
+</p>
+
+---
+
+<p align="center">
+  <strong>1.5.0 preview</strong><br>
+  The screenshots and instructions below show the development version.<br>
+  Version 1.5.0 is not available as a stable download.
 </p>
 
 <p align="center">
@@ -37,17 +43,15 @@ The menus show simulated sessions on a neutral background. The first-run window 
 
 ## Install
 
-Use a Nintendo Switch 2 Pro Controller and a Mac running macOS Ventura 13 or later. The Universal 2 disk image includes Python and targets Apple silicon and Intel. Launch testing used Apple silicon on macOS 27.3.1. Intel and macOS 13 were checked at the binary level only.
+For **stable 1.4.0**, follow the [installation steps](https://github.com/mlstr0m/switch2bridge-macos/blob/v1.4.0/README.md#-install) and [connection guide](https://github.com/mlstr0m/switch2bridge-macos/blob/v1.4.0/README.md#-usage).
 
-Like 1.4.0, this app is ad hoc signed and not notarized. The hosted macOS build runner was unavailable, so 1.5.0 was built locally with the [locked Universal 2 recipe](docs/UNIVERSAL.md).
-
-1. Choose a disk image from [Releases](https://github.com/mlstr0m/switch2bridge-macos/releases). For `Switch2Bridge-v1.5.0.dmg`, run `shasum -a 256 ~/Downloads/Switch2Bridge-v1.5.0.dmg` and compare the result with the published checksum. Stop if the values differ.
-2. Quit any running copy, open the disk image and drag the app into **Applications**. Launch it from there. Finder may display **Switch2Bridge** while the filename remains `Switch2 Bridge.app`.
-3. If macOS blocks the app, review [Apple’s guidance](https://support.apple.com/en-us/102445) before deciding whether to open it. Keep Gatekeeper enabled.
+To try the **1.5.0 preview** on macOS Ventura 13 or later, [build from source](docs/UNIVERSAL.md). The local Universal 2 build was launched on Apple silicon with macOS 27.3.1. Intel and macOS 13 received binary checks only. Like 1.4.0, the app is ad hoc signed and not notarized. Keep Gatekeeper enabled and review [Apple’s guidance](https://support.apple.com/en-us/102445).
 
 **Upgrading or rolling back?** Back up `~/Library/Application Support/Switch2Bridge/mappings.json` first. To return to [1.4.0](https://github.com/mlstr0m/switch2bridge-macos/releases/tag/v1.4.0), quit 1.5.0, replace the app with the older build and restore your saved profile. The older version handles keyboard output differently. Check your mappings and focus the intended app before connecting.
 
-## First connection
+## 1.5.0 preview guide
+
+### First connection
 
 1. Choose **Connect** on first launch. If you chose **Later**, use the controller icon in the Mac menu bar.
 2. Allow Bluetooth when prompted. Hold the controller’s small **SYNC** button until the player lights flash. You can start the search directly in Switch2Bridge, even if System Settings doesn’t list a gamepad.
@@ -55,7 +59,7 @@ Like 1.4.0, this app is ad hoc signed and not notarized. The hosted macOS build 
 
 A manual search lasts about 30 seconds. Choose **Connect automatically** during setup or enable auto-connect in **Settings…** to search on launch and retry after a lost connection or wake. **Cancel** stops a search. **Disconnect** ends the current session without reconnecting. Turn off Auto-connect to prevent another search at the next launch. **Options → Start at Login** only launches the app.
 
-## Choose an output
+### Choose an output
 
 **Keyboard.** If you see **Allow Keyboard Access…**, grant [Accessibility access](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac) only if you want key events. Once input is arriving, enable **Keyboard Output** from the menu or Details. If the option is dimmed, exit Input Test and move a stick. Mapped keys go to the **focused app**. Turn output off before switching to a chat or editor. The app turns it off during Input Test, on sleep and when the connection or incoming reports stop. Enable it again when ready.
 
@@ -71,7 +75,7 @@ These are setup instructions. Verify the bindings in your emulator version. A co
 
 [Custom mappings](docs/guide.md#keyboard-mappings) · [Multiple controllers](docs/guide.md#multi-controller-and-multiple-instances) · [DSU settings](docs/guide.md#dsu-settings)
 
-## Troubleshooting
+### Troubleshooting
 
 Open **Details…** from the menu bar. A Bluetooth or USB link can exist without fresh reports. The report rate measures activity and cannot tell you how quickly a game responds.
 
@@ -85,7 +89,7 @@ Open **Details…** from the menu bar. A Bluetooth or USB link can exist without
 
 ## Help and contributions
 
-[Search issues](https://github.com/mlstr0m/switch2bridge-macos/issues) or [report a problem](https://github.com/mlstr0m/switch2bridge-macos/issues/new). Include the build, macOS version, Mac model, controller firmware if known, actual transport, emulator version and steps to reproduce. **Options → Copy Diagnostics** puts a summary on your clipboard without device names, identifiers, custom keys or paths. Review it before sharing. Raw logs may contain personal data.
+[Search issues](https://github.com/mlstr0m/switch2bridge-macos/issues) or [report a problem](https://github.com/mlstr0m/switch2bridge-macos/issues/new). Include the build, macOS version, Mac model, controller firmware if known, actual transport, emulator version and steps to reproduce. In the 1.5.0 preview, **Options → Copy Diagnostics** puts a summary on your clipboard without device names, identifiers, custom keys or paths. Review it before sharing. Raw logs may contain personal data.
 
 [Build and test](docs/guide.md#development) · [Run a hardware check](docs/HARDWARE.md) · [Protocol and credits](docs/guide.md#credits) · [MIT license](LICENSE) · [Third-party notices](ThirdParty/README.md)
 
